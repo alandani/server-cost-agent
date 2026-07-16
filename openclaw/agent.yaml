@@ -1,0 +1,61 @@
+# OpenClaw Agent Config — Server Cost Alert Agent
+# Place this file in your OpenClaw agents/ directory
+
+name: server-cost-alert
+description: >
+  Monitors Vultr server billing and resource usage every 30 minutes.
+  Uses LM Studio (Qwen2.5 14B) to write natural-language alerts in Bahasa Indonesia.
+  Sends WhatsApp notifications via Fonnte when thresholds are breached.
+  Fires a daily digest at 08:00 WIB regardless of thresholds.
+
+llm:
+  provider: lmstudio
+  base_url: http://localhost:1234/v1
+  model: qwen2.5-14b-instruct
+  temperature: 0.3
+  max_tokens: 300
+
+schedule:
+  # Check every 30 minutes for threshold breaches
+  - cron: "*/30 * * * *"
+    task: check
+
+  # Daily digest at 08:00 WIB (UTC+7 = 01:00 UTC)
+  - cron: "0 1 * * *"
+    task: digest
+
+tasks:
+  check:
+    description: Poll Vultr API and alert only if thresholds are breached
+    run:
+      command: python scripts/vultr_poller.py check
+      working_dir: "{{agent_dir}}/../"
+
+  digest:
+    description: Send daily cost + health summary to WhatsApp
+    run:
+      command: python scripts/vultr_poller.py digest
+      working_dir: "{{agent_dir}}/../"
+
+env:
+  # Set these in your shell profile or .env file — never hardcode
+  VULTR_API_KEY:     "{{env.VULTR_API_KEY}}"
+  FONNTE_TOKEN:      "{{env.FONNTE_TOKEN}}"
+  WHATSAPP_TARGET:   "{{env.WHATSAPP_TARGET}}"
+  LM_STUDIO_URL:     "http://localhost:1234/v1"
+  LM_MODEL:          "qwen2.5-14b-instruct"
+  USD_TO_IDR:        "16200"
+  BILLING_SPIKE_PCT: "20"
+  CPU_ALERT_PCT:     "85"
+
+memory:
+  enabled: true
+  store: billing_history
+  fields:
+    - billing_usd
+    - checked_at
+
+notifications:
+  on_error:
+    whatsapp: true
+    message: "❌ Server Cost Agent error: {{error_message}}"
