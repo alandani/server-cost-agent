@@ -1,10 +1,12 @@
 """
 vultr_poller.py
 Polls Vultr API for billing + resource data, sends to LM Studio for analysis,
-then fires a WhatsApp alert via Fonnte if thresholds are crossed.
+then fires a WhatsApp alert via OpenClaw's built-in WhatsApp channel if
+thresholds are crossed.
 """
 
 import os
+import sys
 import json
 import requests
 from datetime import datetime, timezone
@@ -12,8 +14,6 @@ import zoneinfo
 
 # ── Config ────────────────────────────────────────────────────────────────────
 VULTR_API_KEY      = os.environ["VULTR_API_KEY"]
-FONNTE_TOKEN       = os.environ["FONNTE_TOKEN"]       # from fonnte.com
-WHATSAPP_TARGET    = os.environ["WHATSAPP_TARGET"]    # e.g. "628123456789"
 LM_STUDIO_URL      = os.getenv("LM_STUDIO_URL", "http://localhost:1234/v1")
 LM_MODEL           = os.getenv("LM_MODEL", "google/gemma-4-e4b")
 USD_TO_IDR         = float(os.getenv("USD_TO_IDR", "16200"))  # update daily or pull live
@@ -29,19 +29,24 @@ VULTR_HEADERS = {
 # ── Vultr API helpers ─────────────────────────────────────────────────────────
 
 def get_billing():
-    """Returns current month billing summary from Vultr."""
-    r = requests.get("https://api.vultr.com/v2/billing/history", headers=VULTR_HEADERS, timeout=10)
+    """Returns current pending charges from Vultr account."""
+    r = requests.get("https://api.vultr.com/v2/account", headers=VULTR_HEADERS, timeout=10)
     r.raise_for_status()
-    data = r.json()
-    # Sum charges for current month
-    now = datetime.now(timezone.utc)
-    total_usd = sum(
-        float(item.get("amount", 0))
-        for item in data.get("billing_history", [])
-        if item.get("type") == "charge"
-        and item.get("date", "")[:7] == now.strftime("%Y-%m")
-    )
-    return round(total_usd, 4)
+    return float(r.json()["account"]["pending_charges"])
+
+
+def get_usd_to_idr() -> float:
+    """Fetch live USD→IDR rate from Frankfurter (no API key needed)."""
+    try:
+        r = requests.get(
+            "https://api.frankfurter.app/latest?from=USD&to=IDR",
+            timeout=10
+        )
+        r.raise_for_status()
+        return float(r.json()["rates"]["IDR"])
+    except Exception as e:
+        print(f"[WARN] Could not fetch live rate, using fallback: {e}", file=sys.stderr)
+        return float(os.getenv("USD_TO_IDR", "16200"))
 
 
 def get_instances():
@@ -77,6 +82,21 @@ def save_billing_snapshot(data, path="config/last_billing.json"):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         json.dump(data, f, indent=2)
+
+
+def load_last_alert_date(path="config/last_alert.json") -> str | None:
+    """Returns the WIB calendar date (YYYY-MM-DD) an alert was last sent, if any."""
+    try:
+        with open(path) as f:
+            return json.load(f).get("date")
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+
+def save_last_alert_date(date_str: str, path="config/last_alert.json"):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump({"date": date_str}, f, indent=2)
 
 
 # ── LM Studio analysis ────────────────────────────────────────────────────────
@@ -133,32 +153,22 @@ def has_unhealthy_instance(instances: list) -> bool:
     return any(i["status"] not in ("active", "running") for i in instances)
 
 
-# ── WhatsApp sender ───────────────────────────────────────────────────────────
-
-def send_whatsapp(message: str):
-    """Send message via Fonnte WhatsApp gateway."""
-    r = requests.post(
-        "https://api.fonnte.com/send",
-        headers={"Authorization": FONNTE_TOKEN},
-        data={
-            "target": WHATSAPP_TARGET,
-            "message": message,
-            "countryCode": "62",
-        },
-        timeout=15,
-    )
-    r.raise_for_status()
-    return r.json()
-
-
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def run(mode: str = "check"):
     """
     mode='check'  → only alert if thresholds breached
     mode='digest' → always send daily summary
+
+    Regardless of mode, at most one WhatsApp message is actually sent per
+    WIB calendar day — whichever task (check or digest) triggers first
+    "wins" the day.
     """
-    print(f"[{datetime.now(WIB).strftime('%Y-%m-%d %H:%M WIB')}] Running poller (mode={mode})")
+    print(f"[{datetime.now(WIB).strftime('%Y-%m-%d %H:%M WIB')}] Running poller (mode={mode})", file=sys.stderr)
+
+    global USD_TO_IDR
+    USD_TO_IDR  = get_usd_to_idr()
+    print(f"Live rate: 1 USD = IDR {USD_TO_IDR:,.0f}", file=sys.stderr)
 
     billing_usd = get_billing()
     instances   = get_instances()
@@ -166,16 +176,22 @@ def run(mode: str = "check"):
     spike_pct   = check_billing_spike(billing_usd, prev)
     unhealthy   = has_unhealthy_instance(instances)
 
-    should_alert = mode == "digest" or spike_pct is not None or unhealthy
+    should_alert  = mode == "digest" or spike_pct is not None or unhealthy
+    today_wib     = datetime.now(WIB).strftime("%Y-%m-%d")
+    already_today = load_last_alert_date() == today_wib
 
-    if should_alert:
+    if should_alert and already_today:
+        print(f"Thresholds breached but a WhatsApp message was already sent today ({today_wib}). Skipping.", file=sys.stderr)
+    elif should_alert:
         prompt  = build_analysis_prompt(billing_usd, instances, spike_pct)
         message = ask_llm(prompt)
-        print(f"LLM message:\n{message}\n")
-        result  = send_whatsapp(message)
-        print(f"WhatsApp result: {result}")
+        # This is the ONLY line that writes to stdout: OpenClaw's task
+        # runner captures stdout and routes it through the agent's
+        # configured WhatsApp channel, so nothing else may print here.
+        print(message)
+        save_last_alert_date(today_wib)
     else:
-        print("No thresholds breached. No alert sent.")
+        print("No thresholds breached. No alert sent.", file=sys.stderr)
 
     # Save snapshot for next spike check
     save_billing_snapshot({
