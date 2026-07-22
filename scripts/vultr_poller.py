@@ -16,7 +16,7 @@ import zoneinfo
 VULTR_API_KEY      = os.environ["VULTR_API_KEY"]
 LM_STUDIO_URL      = os.getenv("LM_STUDIO_URL", "http://localhost:1234/v1")
 LM_MODEL           = os.getenv("LM_MODEL", "google/gemma-4-e4b")
-USD_TO_IDR         = float(os.getenv("USD_TO_IDR", "16200"))  # update daily or pull live
+USD_TO_IDR         = float(os.getenv("USD_TO_IDR", "18100"))  # fallback only; live rate is auto-fetched in get_usd_to_idr()
 BILLING_SPIKE_PCT  = float(os.getenv("BILLING_SPIKE_PCT", "20"))  # % week-over-week
 CPU_ALERT_PCT      = float(os.getenv("CPU_ALERT_PCT", "85"))
 WIB                = zoneinfo.ZoneInfo("Asia/Jakarta")
@@ -46,7 +46,7 @@ def get_usd_to_idr() -> float:
         return float(r.json()["rates"]["IDR"])
     except Exception as e:
         print(f"[WARN] Could not fetch live rate, using fallback: {e}", file=sys.stderr)
-        return float(os.getenv("USD_TO_IDR", "16200"))
+        return float(os.getenv("USD_TO_IDR", "18100"))
 
 
 def get_instances():
